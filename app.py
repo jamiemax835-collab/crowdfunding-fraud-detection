@@ -1,11 +1,19 @@
+import json
+import os
+from datetime import datetime, timezone
 
-import hashlib
-
-import streamlit as st
+import numpy as np
 import pandas as pd
+import streamlit as st
 from sklearn.ensemble import IsolationForest
+from sklearn.neighbors import LocalOutlierFactor
+from sklearn.svm import OneClassSVM
+from sklearn.preprocessing import StandardScaler
 from sqlalchemy import create_engine, text
 
+# ---------------------------------------------------------
+# PAGE SETUP
+# ---------------------------------------------------------
 st.set_page_config(
     page_title="Crowdfunding Fraud Detection",
     page_icon="🛡️",
@@ -13,430 +21,443 @@ st.set_page_config(
 )
 
 st.title("🛡️ Crowdfunding Donation Fraud Detection")
-st.caption("Anomaly detection dashboard for reviewing donations.")
-
-st.info(
-    "Suspicious results are warnings for investigation, "
-    "not proof of fraud."
+st.caption("Anomaly detection dashboard for reviewing crowdfunding donations.")
+st.warning(
+    "Academic prototype only. A flagged donation is unusual, not proven fraud. "
+    "Always investigate before taking action."
 )
 
-SAMPLE_DATA = {
-    "donation_id": [f"DON{i:03d}" for i in range(1, 21)],
-    "amount": [
-        20, 50, 100, 30, 75, 5000, 40, 60, 80, 100,
-        25, 9000, 45, 70, 55, 150, 30, 6500, 90, 35
-    ],
-    "donor_age_days": [
-        200, 400, 120, 300, 250, 1, 180, 220, 90, 350,
-        160, 1, 280, 190, 240, 310, 130, 2, 170, 260
-    ],
-    "donations_last_24h": [
-        1, 2, 1, 1, 3, 20, 1, 2, 1, 2,
-        1, 25, 2, 1, 3, 2, 1, 18, 2, 1
-    ],
-    "payment_failures": [
-        0, 0, 0, 0, 1, 5, 0, 0, 0, 0,
-        0, 6, 0, 0, 1, 0, 0, 4, 0, 0
-    ],
-    "country_mismatch": [
-        0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-        0, 1, 0, 0, 0, 0, 0, 1, 0, 0
-    ]
-}
-
-REQUIRED_COLUMNS = [
-    "donation_id",
-    "amount",
-    "donor_age_days",
-    "donations_last_24h",
-    "payment_failures",
-    "country_mismatch"
-]
-
-NUMERIC_COLUMNS = [
-    "amount",
-    "donor_age_days",
-    "donations_last_24h",
-    "payment_failures",
-    "country_mismatch"
-]
+# ---------------------------------------------------------
+# CONFIGURATION
+# Set these in Streamlit: App -> Settings -> Secrets
+#
+# ADMIN_USERNAME = "your-admin-name"
+# ADMIN_PASSWORD = "a-long-unique-password"
+# DATABASE_URL = "postgresql+psycopg2://USER:PASSWORD@HOST/DB?sslmode=require"
+#
+# If DATABASE_URL is omitted, a local SQLite database is used.
+# SQLite on Streamlit Community Cloud may not survive app restarts/redeploys.
+# Use PostgreSQL for persistent cloud history.
+# ---------------------------------------------------------
+def get_setting(name, default=""):
+    try:
+        return st.secrets.get(name, os.environ.get(name, default))
+    except Exception:
+        return os.environ.get(name, default)
 
 
-# DATABASE CONNECTION
+ADMIN_USERNAME = get_setting("ADMIN_USERNAME", "")
+ADMIN_PASSWORD = get_setting("ADMIN_PASSWORD", "")
+DATABASE_URL = get_setting("DATABASE_URL", "sqlite:///crowdfunding_history.db")
+
 @st.cache_resource
 def get_engine():
-    return create_engine(
-        st.secrets["database"]["url"],
-        pool_pre_ping=True
-    )
+    return create_engine(DATABASE_URL, pool_pre_ping=True)
 
-
-def initialize_database(engine):
+def initialise_database():
+    engine = get_engine()
+    id_definition = "BIGSERIAL PRIMARY KEY" if DATABASE_URL.startswith("postgresql") else "INTEGER PRIMARY KEY AUTOINCREMENT"
     with engine.begin() as connection:
-        connection.execute(text("""
-            CREATE TABLE IF NOT EXISTS donations_history (
-                record_id BIGSERIAL PRIMARY KEY,
-                batch_key TEXT NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                donation_id TEXT NOT NULL,
-                amount DOUBLE PRECISION NOT NULL,
-                donor_age_days DOUBLE PRECISION NOT NULL,
-                donations_last_24h DOUBLE PRECISION NOT NULL,
-                payment_failures DOUBLE PRECISION NOT NULL,
-                country_mismatch DOUBLE PRECISION NOT NULL,
-                anomaly_score DOUBLE PRECISION NOT NULL,
-                status TEXT NOT NULL,
-                review_notes TEXT NOT NULL,
-                UNIQUE (batch_key, donation_id)
+        connection.execute(text(f"""
+            CREATE TABLE IF NOT EXISTS analysis_history (
+                id {id_definition},
+                created_at VARCHAR(40) NOT NULL,
+                filename VARCHAR(255),
+                algorithm VARCHAR(80),
+                total_records INTEGER,
+                flagged_records INTEGER,
+                results_json TEXT
             )
         """))
-
-
-def save_donations(engine, data, batch_key):
-    records = data[
-        REQUIRED_COLUMNS + [
-            "Anomaly score",
-            "Status",
-            "Review notes"
-        ]
-    ].copy()
-
-    records = records.rename(columns={
-        "Anomaly score": "anomaly_score",
-        "Status": "status",
-        "Review notes": "review_notes"
-    })
-
-    records["batch_key"] = batch_key
-
-    columns = [
-        "batch_key",
-        "donation_id",
-        "amount",
-        "donor_age_days",
-        "donations_last_24h",
-        "payment_failures",
-        "country_mismatch",
-        "anomaly_score",
-        "status",
-        "review_notes"
-    ]
-
-    rows = records[columns].to_dict(orient="records")
-
-    query = text("""
-        INSERT INTO donations_history (
-            batch_key, donation_id, amount, donor_age_days,
-            donations_last_24h, payment_failures,
-            country_mismatch, anomaly_score, status, review_notes
-        )
-        VALUES (
-            :batch_key, :donation_id, :amount, :donor_age_days,
-            :donations_last_24h, :payment_failures,
-            :country_mismatch, :anomaly_score, :status, :review_notes
-        )
-        ON CONFLICT (batch_key, donation_id) DO NOTHING
-    """)
-
-    with engine.begin() as connection:
-        result = connection.execute(query, rows)
-
-    return result.rowcount
-
-
-def load_history(engine):
-    with engine.connect() as connection:
-        return pd.read_sql(
-            text("""
-                SELECT
-                    record_id,
-                    created_at,
-                    donation_id,
-                    amount,
-                    donor_age_days,
-                    donations_last_24h,
-                    payment_failures,
-                    country_mismatch,
-                    anomaly_score AS "Anomaly score",
-                    status AS "Status",
-                    review_notes AS "Review notes"
-                FROM donations_history
-                ORDER BY created_at DESC, record_id DESC
-            """),
-            connection
-        )
-
-
-# SIDEBAR AND DATA INPUT
-st.sidebar.header("Donation data")
-
-uploaded_file = st.sidebar.file_uploader(
-    "Upload a donations CSV file",
-    type=["csv"]
-)
-
-if uploaded_file is not None:
-    try:
-        df = pd.read_csv(uploaded_file)
-    except Exception as exc:
-        st.error(f"Could not read the CSV file: {exc}")
-        st.stop()
-else:
-    df = pd.DataFrame(SAMPLE_DATA)
-    st.sidebar.success("Using illustrative sample donations.")
-
-missing = [
-    column for column in REQUIRED_COLUMNS
-    if column not in df.columns
-]
-
-if missing:
-    st.error(
-        "Your CSV is missing these columns: "
-        + ", ".join(missing)
-    )
-    st.stop()
-
-df = df[REQUIRED_COLUMNS].copy()
-df["donation_id"] = df["donation_id"].astype("string").str.strip()
-
-if df["donation_id"].isna().any() or (
-    df["donation_id"] == ""
-).any():
-    st.error("Every donation must have a donation ID.")
-    st.stop()
-
-if df["donation_id"].duplicated().any():
-    st.error("Each donation ID must be unique within the uploaded dataset.")
-    st.stop()
-
-for column in NUMERIC_COLUMNS:
-    df[column] = pd.to_numeric(df[column], errors="coerce")
-
-if df[NUMERIC_COLUMNS].isna().any().any():
-    st.error("Some numeric fields are empty or invalid. Please correct your CSV.")
-    st.stop()
-
-if len(df) < 5:
-    st.error("Please provide at least 5 valid donation records.")
-    st.stop()
-
-if not df[NUMERIC_COLUMNS].apply(
-    lambda column: column.map(lambda value: abs(value) != float("inf"))
-).all().all():
-    st.error("Numeric fields must contain finite values.")
-    st.stop()
-
-if (df[NUMERIC_COLUMNS] < 0).any().any():
-    st.error("Numeric donation features cannot contain negative values.")
-    st.stop()
-
-if not df["country_mismatch"].isin([0, 1]).all():
-    st.error("country_mismatch must contain only 0 or 1.")
-    st.stop()
-
-
-# FRAUD DETECTION
-features = df[NUMERIC_COLUMNS].copy()
-
-model = IsolationForest(
-    contamination=0.12,
-    random_state=42
-)
-
-predictions = model.fit_predict(features)
-df["Anomaly score"] = model.decision_function(features)
-
-df["Status"] = [
-    "Suspicious — review" if prediction == -1 else "Normal"
-    for prediction in predictions
-]
-
-
-def explain_row(row):
-    reasons = []
-
-    if row["amount"] >= 1000:
-        reasons.append("Unusually large amount")
-    if row["donor_age_days"] <= 3:
-        reasons.append("Very new donor account")
-    if row["donations_last_24h"] >= 10:
-        reasons.append("Many donations in 24 hours")
-    if row["payment_failures"] >= 3:
-        reasons.append("Repeated payment failures")
-    if row["country_mismatch"] == 1:
-        reasons.append("Country mismatch")
-
-    if not reasons:
-        return "Flagged by model; no simple rule matched."
-
-    return "; ".join(reasons)
-
-
-df["Review notes"] = df.apply(explain_row, axis=1)
-
-
-# DASHBOARD OVERVIEW
-total = len(df)
-suspicious = int(
-    (df["Status"] == "Suspicious — review").sum()
-)
-normal = total - suspicious
-risk_percentage = suspicious / total * 100
-total_amount = df["amount"].sum()
-
-st.subheader("Dashboard overview")
-
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Total donations", f"{total:,}")
-col2.metric("Flagged for review", f"{suspicious:,}")
-col3.metric("Normal results", f"{normal:,}")
-col4.metric("Review rate", f"{risk_percentage:.1f}%")
-
-st.metric("Total donation amount", f"{total_amount:,.2f}")
-
-st.subheader("Donation status breakdown")
-st.bar_chart(df["Status"].value_counts())
-
-st.subheader("Donation amount overview")
-st.bar_chart(df.set_index("donation_id")["amount"])
-
-
-# SAVE CURRENT ANALYSIS
-st.subheader("Save donation history")
-
-st.write(
-    "Save this analysis to your online database. "
-    "The same dataset will not be saved twice under the same batch."
-)
-
-batch_data = df[REQUIRED_COLUMNS].sort_values(
-    "donation_id"
-).to_json(orient="records")
-
-batch_key = hashlib.sha256(
-    batch_data.encode("utf-8")
-).hexdigest()
-
-if st.button("Save donations to database", type="primary"):
-    try:
-        engine = get_engine()
-        initialize_database(engine)
-        saved_count = save_donations(engine, df, batch_key)
-
-        if saved_count:
-            st.success(
-                f"Saved {saved_count} donation record(s) to history."
-            )
-        else:
-            st.info(
-                "This dataset has already been saved. "
-                "No duplicate records were added."
-            )
-
-    except Exception as exc:
-        st.error(
-            "Could not save to the database. Check your Streamlit "
-            "Secrets and Neon connection settings."
-        )
-        st.caption(f"Technical details: {exc}")
-
-
-# SEARCH AND FILTER
-st.subheader("Search and filter donations")
-
-search = st.text_input("Search by donation ID")
-
-status_filter = st.selectbox(
-    "Filter by status",
-    ["All", "Normal", "Suspicious — review"]
-)
-
-filtered = df.copy()
-
-if search.strip():
-    filtered = filtered[
-        filtered["donation_id"].astype(str).str.contains(
-            search.strip(), case=False, na=False
-        )
-    ]
-
-if status_filter != "All":
-    filtered = filtered[filtered["Status"] == status_filter]
-
-st.dataframe(filtered, use_container_width=True)
-
-
-# FLAGGED DONATIONS
-st.subheader("Review flagged donations")
-
-flagged = df[df["Status"] == "Suspicious — review"]
-
-if flagged.empty:
-    st.success("No donations were flagged in this dataset.")
-else:
-    st.warning(
-        "Review flagged records before taking action. "
-        "An anomaly alone does not prove fraud."
-    )
-    st.dataframe(
-        flagged[
-            [
-                "donation_id",
-                "amount",
-                "Status",
-                "Anomaly score",
-                "Review notes"
-            ]
-        ],
-        use_container_width=True
-    )
-
-
-# PERSISTENT DATABASE HISTORY
-st.subheader("Saved donation history")
+    return engine
 
 try:
-    engine = get_engine()
-    initialize_database(engine)
-    history = load_history(engine)
+    engine = initialise_database()
+    database_ready = True
+    database_error = ""
+except Exception as exc:
+    engine = None
+    database_ready = False
+    database_error = str(exc)
 
-    if history.empty:
-        st.info(
-            "No donation history has been saved yet. "
-            "Use the Save donations to database button above."
+# ---------------------------------------------------------
+# ADMIN LOGIN
+# ---------------------------------------------------------
+def admin_login():
+    st.sidebar.subheader("🔐 Administrator")
+    if "admin_logged_in" not in st.session_state:
+        st.session_state.admin_logged_in = False
+
+    if st.session_state.admin_logged_in:
+        st.sidebar.success("Administrator logged in")
+        if st.sidebar.button("Log out"):
+            st.session_state.admin_logged_in = False
+            st.rerun()
+        return True
+
+    if not ADMIN_USERNAME or not ADMIN_PASSWORD:
+        st.sidebar.info(
+            "Admin login is not configured. Add ADMIN_USERNAME and "
+            "ADMIN_PASSWORD in Streamlit Secrets."
         )
-    else:
-        st.metric("Saved donation records", len(history))
-        st.dataframe(history, use_container_width=True)
+        return False
 
-        history_csv = history.to_csv(index=False).encode("utf-8")
+    with st.sidebar.form("admin_login_form"):
+        username = st.text_input("Username")
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Log in")
 
-        st.download_button(
-            label="Download saved history (CSV)",
-            data=history_csv,
-            file_name="saved_donation_history.csv",
-            mime="text/csv"
-        )
+    if submitted:
+        if username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
+            st.session_state.admin_logged_in = True
+            st.rerun()
+        else:
+            st.sidebar.error("Incorrect username or password.")
+    return st.session_state.admin_logged_in
 
-except Exception:
-    st.warning(
-        "Database history is currently unavailable. "
-        "Check your Streamlit Secrets and Neon connection."
+is_admin = admin_login()
+
+# ---------------------------------------------------------
+# SAMPLE DATA
+# ---------------------------------------------------------
+def make_demo_data():
+    rng = np.random.default_rng(42)
+    n = 250
+    data = pd.DataFrame({
+        "donation_id": [f"DON-{i+1:04d}" for i in range(n)],
+        "amount": np.round(rng.lognormal(7.0, 0.65, n), 2),
+        "donor_age_days": rng.integers(1, 1500, n),
+        "donations_last_hour": rng.poisson(1.5, n),
+        "minutes_since_previous": np.round(rng.exponential(120, n) + 1, 1),
+        "campaign_donation_ratio": np.round(rng.lognormal(-0.1, 0.5, n), 2)
+    })
+    unusual = rng.choice(n, 12, replace=False)
+    data.loc[unusual, "amount"] = rng.integers(70000, 150000, len(unusual))
+    data.loc[unusual, "donor_age_days"] = 1
+    data.loc[unusual, "donations_last_hour"] = 15
+    data.loc[unusual, "minutes_since_previous"] = 0.5
+    data.loc[unusual, "campaign_donation_ratio"] = 10
+    return data
+
+# ---------------------------------------------------------
+# INPUTS
+# ---------------------------------------------------------
+st.sidebar.subheader("📂 Donation data")
+uploaded = st.sidebar.file_uploader("Upload donation data (CSV)", type=["csv"])
+if uploaded is not None:
+    try:
+        original_df = pd.read_csv(uploaded)
+        source_name = uploaded.name
+    except Exception as exc:
+        st.error(f"Could not read this CSV file: {exc}")
+        st.stop()
+else:
+    original_df = make_demo_data()
+    source_name = "Built-in demonstration data"
+    st.sidebar.caption("Using demonstration data. Upload your own CSV to analyse real records.")
+
+if original_df.empty:
+    st.error("The uploaded file contains no records.")
+    st.stop()
+
+st.sidebar.subheader("⚙️ Detection settings")
+algorithm = st.sidebar.selectbox(
+    "Machine-learning algorithm",
+    ["Isolation Forest", "Local Outlier Factor", "One-Class SVM"]
+)
+contamination = st.sidebar.slider(
+    "Expected unusual-record proportion",
+    min_value=0.01, max_value=0.30, value=0.05, step=0.01
+)
+
+# Identify likely ID and label columns.
+id_candidates = ["donation_id", "transaction_id", "id", "donationid"]
+id_column = next((c for c in original_df.columns if c.lower() in id_candidates), None)
+label_column = next(
+    (c for c in original_df.columns if c.lower() in ["known_fraud", "is_fraud", "fraud_label"]),
+    None
+)
+
+# Convert numeric-looking columns, then select usable model features.
+working_df = original_df.copy()
+for column in working_df.columns:
+    if column != id_column:
+        working_df[column] = pd.to_numeric(working_df[column], errors="ignore")
+
+numeric_columns = working_df.select_dtypes(include=[np.number]).columns.tolist()
+excluded = {label_column} if label_column else set()
+feature_columns = [
+    c for c in numeric_columns
+    if c not in excluded and c.lower() not in ["id", "donation_id", "transaction_id"]
+]
+
+if not feature_columns:
+    st.error(
+        "No numeric donation fields were found. Your CSV needs at least one numeric "
+        "column, such as amount or donor_age_days."
     )
+    st.info("Example columns: donation_id, amount, donor_age_days, donations_last_hour.")
+    st.stop()
 
+# Prepare features safely.
+X_df = working_df[feature_columns].replace([np.inf, -np.inf], np.nan)
+for column in feature_columns:
+    X_df[column] = pd.to_numeric(X_df[column], errors="coerce")
+X_df = X_df.fillna(X_df.median(numeric_only=True)).fillna(0)
 
-# DOWNLOAD CURRENT ANALYSIS
-csv_data = df.to_csv(index=False).encode("utf-8")
+if len(X_df) < 10:
+    st.error("Please upload at least 10 valid donation records for anomaly detection.")
+    st.stop()
 
+if len(feature_columns) == 1:
+    st.sidebar.caption(f"Model feature: {feature_columns[0]}")
+else:
+    st.sidebar.caption("Model features: " + ", ".join(feature_columns))
+
+# ---------------------------------------------------------
+# MACHINE-LEARNING DETECTION
+# ---------------------------------------------------------
+scaled = StandardScaler().fit_transform(X_df.astype(float))
+
+try:
+    if algorithm == "Isolation Forest":
+        model = IsolationForest(
+            contamination=contamination,
+            random_state=42,
+            n_estimators=200
+        )
+        predictions = model.fit_predict(scaled)
+        anomaly_scores = -model.decision_function(scaled)
+
+    elif algorithm == "Local Outlier Factor":
+        neighbours = min(20, len(X_df) - 1)
+        model = LocalOutlierFactor(
+            n_neighbors=neighbours,
+            contamination=contamination
+        )
+        predictions = model.fit_predict(scaled)
+        anomaly_scores = -model.negative_outlier_factor_
+
+    else:
+        model = OneClassSVM(
+            kernel="rbf",
+            nu=contamination,
+            gamma="scale"
+        )
+        predictions = model.fit_predict(scaled)
+        anomaly_scores = -model.decision_function(scaled)
+
+except Exception as exc:
+    st.error(f"The selected algorithm could not analyse this file: {exc}")
+    st.stop()
+
+results = original_df.copy()
+results["anomaly_score"] = np.round(anomaly_scores, 4)
+results["status"] = np.where(predictions == -1, "Flag for review", "Normal pattern")
+
+# ---------------------------------------------------------
+# EXPLAIN WHY A RECORD WAS FLAGGED
+# These are transparent indicators, not proof of fraud.
+# ---------------------------------------------------------
+def explain_row(row):
+    reasons = []
+    for column in feature_columns:
+        values = pd.to_numeric(X_df[column], errors="coerce").dropna()
+        if values.empty:
+            continue
+        median = values.median()
+        q1, q3 = values.quantile([0.25, 0.75])
+        iqr = q3 - q1
+        value = pd.to_numeric(pd.Series([row[column]]), errors="coerce").iloc[0]
+        if pd.isna(value):
+            continue
+
+        if iqr > 0 and (value > q3 + 3 * iqr or value < q1 - 3 * iqr):
+            direction = "unusually high" if value > q3 else "unusually low"
+            reasons.append(f"{column} is {direction} compared with this dataset")
+        elif median != 0 and abs(value) > abs(median) * 5:
+            direction = "much higher" if abs(value) > abs(median) else "different"
+            reasons.append(f"{column} is {direction} than the typical value")
+
+    if not reasons:
+        reasons.append("The combination of donation features differs from common patterns")
+    return "; ".join(reasons[:3])
+
+results["review_reason"] = [
+    explain_row(X_df.iloc[i]) if predictions[i] == -1 else "No unusual pattern detected"
+    for i in range(len(results))
+]
+results = results.sort_values("anomaly_score", ascending=False).reset_index(drop=True)
+
+flagged_df = results[results["status"] == "Flag for review"].copy()
+normal_count = int((results["status"] == "Normal pattern").sum())
+flagged_count = len(flagged_df)
+total_count = len(results)
+
+# ---------------------------------------------------------
+# DASHBOARD
+# ---------------------------------------------------------
+st.subheader("📊 Donation overview")
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Donations analysed", f"{total_count:,}")
+m2.metric("Flagged for review", f"{flagged_count:,}")
+m3.metric("Normal donations", f"{normal_count:,}")
+m4.metric("Flag rate", f"{flagged_count / total_count * 100:.1f}%")
+
+amount_column = next(
+    (c for c in original_df.columns if c.lower() in ["amount", "donation_amount", "donationamount"]),
+    None
+)
+if amount_column:
+    amount_total = pd.to_numeric(original_df[amount_column], errors="coerce").sum()
+    st.metric("Total donation amount", f"{amount_total:,.2f}")
+
+if flagged_count:
+    st.error(
+        f"🚨 {flagged_count} donation(s) have unusual patterns and need human review."
+    )
+else:
+    st.success("No donations were flagged by the selected model.")
+
+left, right = st.columns(2)
+with left:
+    st.subheader("Normal vs flagged donations")
+    st.bar_chart(results["status"].value_counts())
+with right:
+    st.subheader("Highest anomaly scores")
+    chart_df = results.head(15).copy()
+    if id_column and id_column in chart_df.columns:
+        chart_df = chart_df.set_index(id_column)
+        st.bar_chart(chart_df["anomaly_score"])
+    else:
+        st.bar_chart(chart_df["anomaly_score"])
+
+st.subheader("🔎 Donation analysis results")
+status_filter = st.selectbox(
+    "Filter donation status",
+    ["All", "Flag for review", "Normal pattern"]
+)
+view_df = results.copy()
+if status_filter != "All":
+    view_df = view_df[view_df["status"] == status_filter]
+
+preferred_columns = []
+if id_column:
+    preferred_columns.append(id_column)
+preferred_columns += feature_columns + ["anomaly_score", "status", "review_reason"]
+if label_column and label_column in results.columns:
+    preferred_columns.append(label_column)
+preferred_columns = list(dict.fromkeys(c for c in preferred_columns if c in view_df.columns))
+st.dataframe(view_df[preferred_columns], use_container_width=True, hide_index=True)
+
+st.subheader("🚨 Suspicious donations requiring review")
+if flagged_count:
+    st.dataframe(
+        flagged_df[preferred_columns],
+        use_container_width=True,
+        hide_index=True
+    )
+else:
+    st.info("No donations are currently flagged.")
+
+# ---------------------------------------------------------
+# SAVE ANALYSIS HISTORY
+# ---------------------------------------------------------
+st.subheader("💾 Save this analysis")
+if st.button("Save analysis to history", disabled=not database_ready):
+    try:
+        history_json = results.to_json(orient="records", date_format="iso")
+        with engine.begin() as connection:
+            connection.execute(
+                text("""
+                    INSERT INTO analysis_history
+                    (created_at, filename, algorithm, total_records, flagged_records, results_json)
+                    VALUES (:created_at, :filename, :algorithm, :total_records, :flagged_records, :results_json)
+                """),
+                {
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "filename": source_name,
+                    "algorithm": algorithm,
+                    "total_records": int(total_count),
+                    "flagged_records": int(flagged_count),
+                    "results_json": history_json
+                }
+            )
+        st.success("Analysis saved successfully.")
+    except Exception as exc:
+        st.error(f"Could not save analysis: {exc}")
+
+if not database_ready:
+    st.warning(f"Database is not available: {database_error}")
+
+# ---------------------------------------------------------
+# HISTORY (ADMIN ONLY)
+# ---------------------------------------------------------
+with st.expander("📚 Previous analysis history"):
+    if not is_admin:
+        st.info("Log in as an administrator from the sidebar to view saved history.")
+    elif not database_ready:
+        st.error("History is unavailable because the database connection failed.")
+    else:
+        try:
+            with engine.connect() as connection:
+                history = pd.read_sql(
+                    text("""
+                        SELECT id, created_at, filename, algorithm,
+                               total_records, flagged_records
+                        FROM analysis_history
+                        ORDER BY id DESC
+                        LIMIT 100
+                    """),
+                    connection
+                )
+            if history.empty:
+                st.info("No saved analyses yet. Run an analysis and select Save analysis to history.")
+            else:
+                st.dataframe(history, use_container_width=True, hide_index=True)
+                selected_id = st.number_input(
+                    "Enter an analysis ID to view its saved results",
+                    min_value=1,
+                    step=1
+                )
+                if st.button("Load saved analysis"):
+                    with engine.connect() as connection:
+                        saved = connection.execute(
+                            text("SELECT results_json FROM analysis_history WHERE id = :id"),
+                            {"id": int(selected_id)}
+                        ).fetchone()
+                    if saved:
+                        st.dataframe(pd.read_json(saved[0]), use_container_width=True)
+                    else:
+                        st.warning("That analysis ID was not found.")
+        except Exception as exc:
+            st.error(f"Could not load history: {exc}")
+
+# ---------------------------------------------------------
+# DOWNLOAD REPORT
+# ---------------------------------------------------------
+st.subheader("📥 Download report")
+csv_data = results.to_csv(index=False).encode("utf-8")
 st.download_button(
-    label="Download analysis report (CSV)",
+    "Download complete analysis as CSV",
     data=csv_data,
-    file_name="donation_fraud_analysis.csv",
+    file_name="crowdfunding_fraud_analysis.csv",
     mime="text/csv"
 )
 
-st.caption(
-    "Academic prototype. Sample donations are illustrative, "
-    "and model results depend on the supplied data."
-)
+# ---------------------------------------------------------
+# MODEL NOTES / DEFENCE EXPLANATION
+# ---------------------------------------------------------
+with st.expander("ℹ️ How the system works"):
+    st.markdown("""
+    1. The user uploads donation records in CSV format, or uses demonstration data.
+    2. The system identifies numeric donation features and prepares the data.
+    3. The selected unsupervised machine-learning algorithm looks for unusual patterns.
+    4. Donations identified as unusual are flagged for human review.
+    5. The system displays anomaly scores, review explanations, charts and downloadable results.
+    6. An administrator can save and inspect previous analyses.
+
+    **Important limitations:** An anomaly is not proof of fraud. The explanation panel
+    highlights unusual values and patterns; it does not establish criminal intent.
+    Results should be validated with representative, correctly labelled real-world data.
+    """)
